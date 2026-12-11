@@ -1,3 +1,68 @@
+
+
+## English
+
+### Overview
+
+The project has three Spring Boot services and Kafka. It uses both asynchronous messaging and synchronous HTTP:
+
+| Service | Port | Responsibility | Inter-service communication |
+| --- | --- | --- | --- |
+| `order-service` | 8082 | Create/query orders and process inventory results | Publishes order events and consumes inventory events via Kafka; calls shipping using `RestTemplate` |
+| `product-service` | 8081 | Manage products and inventory | Consumes order events and publishes inventory results via Kafka |
+| `shipping-service` | 8083 | Create/query shipment records | Exposes HTTP endpoints; its code has no Kafka producer or consumer |
+| Kafka | 9092 | Transport events | Topics: `order-events` and `inventory-events` |
+
+```text
+Client --HTTP POST /orders--> Order service
+Order service --Kafka order-events--> Product service
+Product service --Kafka inventory-events--> Order service
+Order service --HTTP POST /shipments (RestTemplate)--> Shipping service
+Client --HTTP GET--> Each service for results
+```
+
+The order service does not call the product service directly over HTTP, and product and shipping do not call each other. Kafka decouples order creation from inventory processing; the shipping HTTP request is synchronous and is made while the order service handles a successful inventory event. The inherited Kafka dependency alone does not mean every service uses Kafka.
+
+### Order data flow
+
+1. The client sends `{"productId":1,"quantity":2}` to `POST http://localhost:8082/orders`. The order service generates an incrementing `id`, stores the order as `PENDING`, sends an event, and returns the order. Inventory processing is asynchronous, so the order must not be assumed confirmed when the response arrives.
+2. The order service sends JSON to `order-events`, for example `{"orderId":1,"productId":1,"quantity":2}`. `orderId` correlates subsequent processing. The message has no `type` field, although the code comment calls it `ORDER_CREATED`.
+3. The product service consumes the event, deduplicates by `orderId` in the current process, and looks up `productId`. It subtracts `quantity` if the product exists and has enough stock; otherwise stock is unchanged.
+4. The product service sends JSON to `inventory-events`: `{"orderId":1,"type":"INVENTORY_RESERVED"}` on success, or `{"orderId":1,"type":"INVENTORY_INSUFFICIENT"}` on failure. The message does not include the product, quantity, or remaining stock.
+5. On `INVENTORY_RESERVED`, the order service changes an existing order to `CONFIRMED`, then uses `RestTemplate` to POST `{"orderId":1}` to `http://localhost:8083/shipments`. Any other `type` changes an existing order to `CANCELLED` without calling shipping.
+6. The shipping service creates and returns `{"orderId":1,"status":"SHIPPED"}` and stores it in an in-memory list. The order service does not use the response; clients can query each service for the results. `SHIPPED` is a status assigned by this demo, not evidence of an actual carrier integration.
+
+For example, product 1 starts with stock 100. Ordering 2 should normally leave stock 98, confirm the order and create a shipment; ordering 1000 should cancel the order without a shipment. These are expected code paths, not results from a runtime test.
+
+### Data and endpoints
+
+| Data | Fields | Purpose |
+| --- | --- | --- |
+| Order | `id`, `productId`, `quantity`, `status` | Local order state; creation only uses `productId` and `quantity` from the request |
+| Product | `id`, `name`, `quantity`, `price` | Local product and stock; initial product is `1`, `iPhone`, `100`, `999.0` |
+| Order event | `orderId`, `productId`, `quantity` | Order service → Kafka → product service |
+| Inventory event | `orderId`, `type` | Product service → Kafka → order service |
+| Shipping request | `orderId` | Order service → HTTP → shipping service |
+| Shipment record/response | `orderId`, `status` | Created and stored by shipping; response is returned to order but not used |
+
+Client endpoints: order exposes `POST /orders`, `GET /orders`, `GET /orders/{id}`; product exposes `GET /products`, `GET /products/{id}`, `POST /products` (insert or replace by `id`), `DELETE /products/{id}`; shipping exposes `POST /shipments`, `GET /shipments`. A missing individual order or product returns `404`. The shipment creation endpoint uses only the request's `orderId` and sets `status` to `SHIPPED`.
+
+### Configuration and limitations
+
+- Kafka is configured at `localhost:9092`; consumer groups are `product` and `order`. Values use JSON serialization/deserialization, without producer type headers; each consumer configures its own event type. Topic names are in code. `earliest` applies when there is no usable committed offset; it does not mean every startup replays all messages.
+- `docker-compose.yml` defines only Kafka (`apache/kafka:3.8.0`) and its port mapping; it does not define the applications or explicitly create topics. Start the services separately using the commands in the root `README.md`.
+- Orders, stock, shipments and product-side deduplication are in memory, not a database, and are lost on restart. Order IDs also reset; replayed messages may deduct stock again.
+- Send results are not awaited or explicitly handled. There is no cross-service transaction, compensation, or reliable-delivery guarantee in the code. Product-side deduplication is not persistent, and the order consumer does not deduplicate; duplicate successful inventory events can create duplicate shipments.
+- The order is marked `CONFIRMED` before the shipping call; there is no code-level rollback if that call fails. A successful inventory event still calls shipping even when the order is absent.
+- Order quantities are not explicitly validated; a negative quantity increases stock. This is a limitation of the current implementation, not recommended business behavior.
+
+### Source references
+
+- Order endpoints, event production/consumption and `RestTemplate`: `order-service/src/main/java/com/demo/order/App.java`; configuration: `order-service/src/main/resources/application.properties`.
+- Product endpoints, inventory processing and events: `product-service/src/main/java/com/demo/product/App.java`; configuration: `product-service/src/main/resources/application.properties`.
+- Shipping endpoints: `shipping-service/src/main/java/com/demo/shipping/App.java`; port: `shipping-service/src/main/resources/application.properties`.
+- Dependencies and modules: root `pom.xml`; Kafka container: `docker-compose.yml`.
+
 # 微服务通信与数据流 / Microservice communication and data flow
 
 ## 中文
@@ -62,66 +127,3 @@
 - 商品接口、库存处理与事件：`product-service/src/main/java/com/demo/product/App.java`；配置：`product-service/src/main/resources/application.properties`。
 - 配送接口：`shipping-service/src/main/java/com/demo/shipping/App.java`；端口：`shipping-service/src/main/resources/application.properties`。
 - 依赖和模块：根目录 `pom.xml`；Kafka 容器：`docker-compose.yml`。
-
-## English
-
-### Overview
-
-The project has three Spring Boot services and Kafka. It uses both asynchronous messaging and synchronous HTTP:
-
-| Service | Port | Responsibility | Inter-service communication |
-| --- | --- | --- | --- |
-| `order-service` | 8082 | Create/query orders and process inventory results | Publishes order events and consumes inventory events via Kafka; calls shipping using `RestTemplate` |
-| `product-service` | 8081 | Manage products and inventory | Consumes order events and publishes inventory results via Kafka |
-| `shipping-service` | 8083 | Create/query shipment records | Exposes HTTP endpoints; its code has no Kafka producer or consumer |
-| Kafka | 9092 | Transport events | Topics: `order-events` and `inventory-events` |
-
-```text
-Client --HTTP POST /orders--> Order service
-Order service --Kafka order-events--> Product service
-Product service --Kafka inventory-events--> Order service
-Order service --HTTP POST /shipments (RestTemplate)--> Shipping service
-Client --HTTP GET--> Each service for results
-```
-
-The order service does not call the product service directly over HTTP, and product and shipping do not call each other. Kafka decouples order creation from inventory processing; the shipping HTTP request is synchronous and is made while the order service handles a successful inventory event. The inherited Kafka dependency alone does not mean every service uses Kafka.
-
-### Order data flow
-
-1. The client sends `{"productId":1,"quantity":2}` to `POST http://localhost:8082/orders`. The order service generates an incrementing `id`, stores the order as `PENDING`, sends an event, and returns the order. Inventory processing is asynchronous, so the order must not be assumed confirmed when the response arrives.
-2. The order service sends JSON to `order-events`, for example `{"orderId":1,"productId":1,"quantity":2}`. `orderId` correlates subsequent processing. The message has no `type` field, although the code comment calls it `ORDER_CREATED`.
-3. The product service consumes the event, deduplicates by `orderId` in the current process, and looks up `productId`. It subtracts `quantity` if the product exists and has enough stock; otherwise stock is unchanged.
-4. The product service sends JSON to `inventory-events`: `{"orderId":1,"type":"INVENTORY_RESERVED"}` on success, or `{"orderId":1,"type":"INVENTORY_INSUFFICIENT"}` on failure. The message does not include the product, quantity, or remaining stock.
-5. On `INVENTORY_RESERVED`, the order service changes an existing order to `CONFIRMED`, then uses `RestTemplate` to POST `{"orderId":1}` to `http://localhost:8083/shipments`. Any other `type` changes an existing order to `CANCELLED` without calling shipping.
-6. The shipping service creates and returns `{"orderId":1,"status":"SHIPPED"}` and stores it in an in-memory list. The order service does not use the response; clients can query each service for the results. `SHIPPED` is a status assigned by this demo, not evidence of an actual carrier integration.
-
-For example, product 1 starts with stock 100. Ordering 2 should normally leave stock 98, confirm the order and create a shipment; ordering 1000 should cancel the order without a shipment. These are expected code paths, not results from a runtime test.
-
-### Data and endpoints
-
-| Data | Fields | Purpose |
-| --- | --- | --- |
-| Order | `id`, `productId`, `quantity`, `status` | Local order state; creation only uses `productId` and `quantity` from the request |
-| Product | `id`, `name`, `quantity`, `price` | Local product and stock; initial product is `1`, `iPhone`, `100`, `999.0` |
-| Order event | `orderId`, `productId`, `quantity` | Order service → Kafka → product service |
-| Inventory event | `orderId`, `type` | Product service → Kafka → order service |
-| Shipping request | `orderId` | Order service → HTTP → shipping service |
-| Shipment record/response | `orderId`, `status` | Created and stored by shipping; response is returned to order but not used |
-
-Client endpoints: order exposes `POST /orders`, `GET /orders`, `GET /orders/{id}`; product exposes `GET /products`, `GET /products/{id}`, `POST /products` (insert or replace by `id`), `DELETE /products/{id}`; shipping exposes `POST /shipments`, `GET /shipments`. A missing individual order or product returns `404`. The shipment creation endpoint uses only the request's `orderId` and sets `status` to `SHIPPED`.
-
-### Configuration and limitations
-
-- Kafka is configured at `localhost:9092`; consumer groups are `product` and `order`. Values use JSON serialization/deserialization, without producer type headers; each consumer configures its own event type. Topic names are in code. `earliest` applies when there is no usable committed offset; it does not mean every startup replays all messages.
-- `docker-compose.yml` defines only Kafka (`apache/kafka:3.8.0`) and its port mapping; it does not define the applications or explicitly create topics. Start the services separately using the commands in the root `README.md`.
-- Orders, stock, shipments and product-side deduplication are in memory, not a database, and are lost on restart. Order IDs also reset; replayed messages may deduct stock again.
-- Send results are not awaited or explicitly handled. There is no cross-service transaction, compensation, or reliable-delivery guarantee in the code. Product-side deduplication is not persistent, and the order consumer does not deduplicate; duplicate successful inventory events can create duplicate shipments.
-- The order is marked `CONFIRMED` before the shipping call; there is no code-level rollback if that call fails. A successful inventory event still calls shipping even when the order is absent.
-- Order quantities are not explicitly validated; a negative quantity increases stock. This is a limitation of the current implementation, not recommended business behavior.
-
-### Source references
-
-- Order endpoints, event production/consumption and `RestTemplate`: `order-service/src/main/java/com/demo/order/App.java`; configuration: `order-service/src/main/resources/application.properties`.
-- Product endpoints, inventory processing and events: `product-service/src/main/java/com/demo/product/App.java`; configuration: `product-service/src/main/resources/application.properties`.
-- Shipping endpoints: `shipping-service/src/main/java/com/demo/shipping/App.java`; port: `shipping-service/src/main/resources/application.properties`.
-- Dependencies and modules: root `pom.xml`; Kafka container: `docker-compose.yml`.
