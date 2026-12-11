@@ -1,0 +1,4 @@
+# Project exclude paths
+/order-service/target/
+/product-service/target/
+/shipping-service/target/
